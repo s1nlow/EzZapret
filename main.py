@@ -26,7 +26,7 @@ from tkinter import filedialog
 
 
 PROGRAM_NAME = "EzZapret"
-PROGRAM_VERSION = "1.3.2"
+PROGRAM_VERSION = "1.3.3"
 PROJECT_GITHUB_URL = "https://github.com/s1nlow/EzZapret"
 ZAPRET_GITHUB_URL = "https://github.com/Flowseal/zapret-discord-youtube"
 ZAPRET_OWNER = "Flowseal"
@@ -443,6 +443,7 @@ class EzZapretApp(ctk.CTk):
         self.cancelTests = False
         self.restoreServiceAfterTests = False
         self.downloadPercent = 0
+        self.serviceStartupWarning = ""
 
         self.title(PROGRAM_NAME)
         self.geometry("640x700")
@@ -1196,6 +1197,15 @@ class EzZapretApp(ctk.CTk):
         }.get(gameCapability, "Неизвестно")
         add("Game Filter", gameCapabilityText)
         add("Служба zapret", "Запущена" if self.isServiceRunning() else "Не запущена")
+        serviceStartType = self.getServiceStartType()
+        startTypeText = {
+            2: "Автоматически (будет исправлено при запуске EzZapret)",
+            3: "Вручную",
+            4: "Отключена",
+        }.get(serviceStartType, "Не установлена / не удалось определить")
+        add("Тип запуска службы", startTypeText)
+        if self.serviceStartupWarning:
+            add("Исправление автозапуска", self.serviceStartupWarning)
         installed = self.getInstalledZapretVersion() or "Не определена"
         add("Установленная версия", installed)
         add("Последняя известная версия", self.latestVersion or "Не проверена")
@@ -1768,6 +1778,10 @@ class EzZapretApp(ctk.CTk):
             self.after(250, self.restartAsAdmin)
             return
 
+        # Older EzZapret releases registered zapret as an automatic service.
+        # Switch an existing service to manual start so it cannot launch at boot.
+        self.ensureServiceManualStart()
+
         if not (ZAPRET_DIR / "service.bat").exists():
             self.setBusy(True, "Zapret не найден. Скачиваю последнюю версию…")
             self.startWorker(self.installLatestTask, self.onZapretInstalled)
@@ -1991,8 +2005,8 @@ class EzZapretApp(ctk.CTk):
         wasRunning = self.isServiceRunning()
         savedUserFiles = self.saveUserFiles() if ZAPRET_DIR.exists() else {}
 
-        if wasRunning:
-            progress("Останавливаю службу перед обновлением…")
+        if self.isServiceInstalled() or wasRunning:
+            progress("Останавливаю и удаляю службу перед обновлением…")
             self.removeServiceSilently()
 
         backupDir = TEMP_DIR / "old_zapret"
@@ -2376,6 +2390,47 @@ class EzZapretApp(ctk.CTk):
             return tcpRange, udpRange
         return "12", "12"
 
+    def getServiceStartType(self):
+        """Return the Windows service Start value: 2=automatic, 3=manual, 4=disabled."""
+        serviceKey = rf"HKLM\SYSTEM\CurrentControlSet\Services\{SERVICE_NAME}"
+        try:
+            _, output = self.runCommand(
+                ["reg", "query", serviceKey, "/v", "Start"],
+                check=False,
+                timeout=5,
+            )
+            match = re.search(
+                r"\bStart\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)",
+                output,
+                re.IGNORECASE,
+            )
+            if not match:
+                return None
+            return int(match.group(1), 0)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+
+    def ensureServiceManualStart(self):
+        """Migrate a leftover auto-start zapret service from older EzZapret builds."""
+        self.serviceStartupWarning = ""
+        if not self.isServiceInstalled():
+            return True
+
+        if self.getServiceStartType() == 3:
+            return True
+
+        code, output = self.runCommand(
+            ["sc", "config", SERVICE_NAME, "start=", "demand"],
+            check=False,
+            timeout=10,
+        )
+        if code != 0 or self.getServiceStartType() != 3:
+            self.serviceStartupWarning = (
+                output or "Windows не подтвердил переход службы zapret на ручной запуск."
+            )
+            return False
+        return True
+
     def installSelectedServiceDirect(self):
         strategy = self.settings.get("strategy", "general.bat")
         if strategy not in self.getStrategyList():
@@ -2394,7 +2449,7 @@ class EzZapretApp(ctk.CTk):
                 "DisplayName=",
                 "zapret",
                 "start=",
-                "auto",
+                "demand",
             ],
             check=True,
         )
@@ -2955,8 +3010,8 @@ class EzZapretApp(ctk.CTk):
             raise RuntimeError("Не удалось определить установленную версию zapret.")
 
         wasRunning = self.isServiceRunning()
-        if wasRunning:
-            progress("Останавливаю службу zapret…")
+        if self.isServiceInstalled() or wasRunning:
+            progress("Останавливаю и удаляю службу zapret…")
             self.removeServiceSilently()
 
         listsDir = ZAPRET_DIR / "lists"
@@ -3387,22 +3442,42 @@ class EzZapretApp(ctk.CTk):
         self.installSelectedServiceDirect()
 
     def removeServiceSilently(self):
-        self.runCommand(["net", "stop", SERVICE_NAME], check=False, timeout=20)
-        self.runCommand(["sc", "delete", SERVICE_NAME], check=False, timeout=20)
-        self.runCommand(["taskkill", "/IM", "winws.exe", "/F"], check=False, timeout=10)
+        """Stop and remove zapret, then clean up its WinDivert driver services."""
+        if self.isServiceInstalled():
+            self.runCommand(["sc", "stop", SERVICE_NAME], check=False, timeout=15)
 
-        self.runCommand(["net", "stop", "WinDivert"], check=False, timeout=15)
-        self.runCommand(["sc", "delete", "WinDivert"], check=False, timeout=15)
-        self.runCommand(["net", "stop", "WinDivert14"], check=False, timeout=15)
-        self.runCommand(["sc", "delete", "WinDivert14"], check=False, timeout=15)
+            # Give the service controller time to report STOPPED before deletion.
+            for _ in range(40):
+                if not self.isServiceRunning():
+                    break
+                time.sleep(0.25)
 
-        for _ in range(20):
+        # A failed service stop can leave winws.exe alive; terminate it before deleting.
+        self.runCommand(
+            ["taskkill", "/IM", "winws.exe", "/F"],
+            check=False,
+            timeout=10,
+        )
+
+        if self.isServiceInstalled():
+            self.runCommand(["sc", "delete", SERVICE_NAME], check=False, timeout=15)
+
+        # A deleted service can remain briefly while Windows releases its handles.
+        for _ in range(40):
             if not self.isServiceInstalled():
-                return
-            time.sleep(0.3)
+                break
+            time.sleep(0.25)
 
-        if self.isServiceRunning():
-            raise RuntimeError("Не удалось полностью удалить службу zapret.")
+        if self.isServiceInstalled():
+            raise RuntimeError(
+                "Windows не удалил службу zapret. Закройте программы, использующие "
+                "winws.exe/WinDivert, и повторите отключение."
+            )
+
+        # Match Flowseal's Remove Services cleanup for the bundled WinDivert drivers.
+        for driverName in ("WinDivert", "WinDivert14"):
+            self.runCommand(["net", "stop", driverName], check=False, timeout=15)
+            self.runCommand(["sc", "delete", driverName], check=False, timeout=15)
 
     def isServiceInstalled(self):
         try:
@@ -3449,11 +3524,15 @@ class EzZapretApp(ctk.CTk):
                 pass
 
         try:
-            if self.isServiceRunning():
+            if self.isServiceInstalled() or self.isServiceRunning():
                 self.removeServiceSilently()
-        except RuntimeError:
-            # Do not keep the GUI open forever when Windows refuses service removal.
-            pass
+        except RuntimeError as error:
+            self.showError(
+                "Не удалось полностью отключить zapret. "
+                "Приложение оставлено открытым, чтобы можно было повторить отключение.\n\n"
+                f"Подробности: {error}"
+            )
+            return
 
         self.saveSettings()
         self.destroy()
