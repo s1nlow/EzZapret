@@ -26,7 +26,7 @@ from tkinter import filedialog
 
 
 PROGRAM_NAME = "EzZapret"
-PROGRAM_VERSION = "1.3.3"
+PROGRAM_VERSION = "1.3.4"
 PROJECT_GITHUB_URL = "https://github.com/s1nlow/EzZapret"
 ZAPRET_GITHUB_URL = "https://github.com/Flowseal/zapret-discord-youtube"
 ZAPRET_OWNER = "Flowseal"
@@ -1186,7 +1186,9 @@ class EzZapretApp(ctk.CTk):
         add("Права администратора", "Да" if self.isAdmin() else "Нет")
         add("Папка zapret", "Найдена" if ZAPRET_DIR.exists() else "Не найдена")
         add("service.bat", "Найден" if (ZAPRET_DIR / "service.bat").exists() else "Не найден")
-        add("winws.exe", "Найден" if (ZAPRET_DIR / "bin" / "winws.exe").exists() else "Не найден")
+        winwsPath = self.getWinwsExecutablePath()
+        winwsLabel = winwsPath.name if winwsPath else "Не найден"
+        add("Ядро zapret", winwsLabel)
         add("WinDivert", "Найден" if (ZAPRET_DIR / "bin" / "WinDivert.dll").exists() else "Не найден")
         add("Выбранная стратегия", self.settings.get("strategy", "general.bat"))
         gameCapability = self.getGameFilterCapability()
@@ -2069,6 +2071,28 @@ class EzZapretApp(ctk.CTk):
                     raise RuntimeError("Архив содержит небезопасный путь.")
             archive.extractall(extractDir)
 
+    @staticmethod
+    def findWinwsExecutable(folder):
+        """Find a supported Flowseal kernel executable in a zapret bundle."""
+        binDir = Path(folder) / "bin"
+        for executableName in ("winws2.exe", "winws.exe"):
+            executablePath = binDir / executableName
+            if executablePath.is_file():
+                return executablePath
+
+        # Keep the detector extensible for a future winws3.exe-style kernel.
+        if binDir.is_dir():
+            candidates = sorted(
+                path for path in binDir.glob("winws*.exe")
+                if re.fullmatch(r"winws\d*\.exe", path.name, re.IGNORECASE)
+            )
+            if candidates:
+                return candidates[0]
+        return None
+
+    def getWinwsExecutablePath(self, folder=None):
+        return self.findWinwsExecutable(folder or ZAPRET_DIR)
+
     def findZapretRoot(self, extractDir):
         candidates = [extractDir, *extractDir.iterdir()]
         for candidate in candidates:
@@ -2079,13 +2103,16 @@ class EzZapretApp(ctk.CTk):
             if self.isZapretRoot(serviceFile.parent):
                 return serviceFile.parent
 
-        raise RuntimeError("Не удалось найти распакованный zapret с bin/winws.exe.")
+        raise RuntimeError(
+            "Не удалось найти корневую папку zapret: ожидаются service.bat "
+            r"и bin\winws.exe либо bin\winws2.exe."
+        )
 
     def isZapretRoot(self, folder):
         return (
             folder.is_dir()
-            and (folder / "service.bat").exists()
-            and (folder / "bin" / "winws.exe").exists()
+            and (folder / "service.bat").is_file()
+            and self.findWinwsExecutable(folder) is not None
         )
 
     def saveUserFiles(self):
@@ -2302,7 +2329,7 @@ class EzZapretApp(ctk.CTk):
 
     def buildStrategyServiceCommand(self, strategyName):
         strategyFile = ZAPRET_DIR / strategyName
-        if not strategyFile.exists():
+        if not strategyFile.is_file():
             raise RuntimeError(f"Файл стратегии не найден: {strategyName}")
 
         text = strategyFile.read_text(encoding="utf-8", errors="ignore")
@@ -2314,11 +2341,7 @@ class EzZapretApp(ctk.CTk):
             if not line or line.startswith("::"):
                 continue
 
-            if currentLine:
-                currentLine += " " + line
-            else:
-                currentLine = line
-
+            currentLine = f"{currentLine} {line}".strip() if currentLine else line
             if currentLine.endswith("^"):
                 currentLine = currentLine[:-1].rstrip()
                 continue
@@ -2330,31 +2353,117 @@ class EzZapretApp(ctk.CTk):
             logicalLines.append(currentLine)
 
         commandLine = ""
+        strategyExecutableName = ""
+        executablePattern = re.compile(
+            r'(?i)"?%BIN%[\\/]*(winws\d*\.exe)"?\s+(.+)$'
+        )
         for line in logicalLines:
-            match = re.search(r'(?i)"?%BIN%[\\/]*winws\.exe"?\s+(.+)$', line)
+            match = executablePattern.search(line)
             if match:
-                commandLine = match.group(1).strip()
+                strategyExecutableName = match.group(1)
+                commandLine = match.group(2).strip()
                 break
 
         if not commandLine:
             raise RuntimeError(
-                f"Не удалось найти команду winws.exe в стратегии {strategyName}."
+                f"Не удалось найти команду winws.exe/winws2.exe в стратегии {strategyName}."
             )
+
+        # Prefer the executable explicitly referenced by this strategy. Some
+        # bundles may ship more than one compatible kernel side by side.
+        strategyExecutablePath = ZAPRET_DIR / "bin" / strategyExecutableName
+        if not strategyExecutablePath.is_file():
+            raise RuntimeError(
+                f"Стратегия {strategyName} требует {strategyExecutableName}, "
+                "но этот файл отсутствует в папке bin."
+            )
+        executablePath = strategyExecutablePath
 
         binPath = str((ZAPRET_DIR / "bin").resolve()) + "\\"
         listsPath = str((ZAPRET_DIR / "lists").resolve()) + "\\"
+        luaPath = str((ZAPRET_DIR / "lua").resolve()) + "\\"
         gameFilterTcp, gameFilterUdp = self.getGameFilterValues()
         gameFilterValue = gameFilterTcp if gameFilterTcp != "12" else gameFilterUdp
 
         commandLine = commandLine.replace("%BIN%", binPath)
         commandLine = commandLine.replace("%LISTS%", listsPath)
+        commandLine = commandLine.replace("%LUA%", luaPath)
         commandLine = commandLine.replace("%GameFilterTCP%", gameFilterTcp)
         commandLine = commandLine.replace("%GameFilterUDP%", gameFilterUdp)
         commandLine = commandLine.replace("%GameFilter%", gameFilterValue)
         commandLine = commandLine.replace("%~dp0", str(ZAPRET_DIR.resolve()) + "\\")
 
-        winwsPath = str((ZAPRET_DIR / "bin" / "winws.exe").resolve())
+        if strategyExecutableName.lower() != "winws.exe":
+            youtubeOptions, youtubeProfile = self.getYoutubeWsArguments()
+            commandLine = commandLine.replace("%YoutubeWSOptions%", youtubeOptions)
+            commandLine = commandLine.replace("%YoutubeWSProfile%", youtubeProfile)
+            # Flowseal 2.x service.bat prepends --chdir for the zapret2 kernel.
+            commandLine = "--chdir " + commandLine
+        else:
+            # These variables are not used by Flowseal 1.x strategies.
+            commandLine = commandLine.replace("%YoutubeWSOptions%", "")
+            commandLine = commandLine.replace("%YoutubeWSProfile%", "")
+
+        winwsPath = str(executablePath.resolve())
         return f'"{winwsPath}" {commandLine}'
+
+    def getYoutubeWsArguments(self):
+        """Build Flowseal 2.x YouTube WS arguments using service.bat defaults."""
+        settingsFile = ZAPRET_DIR / "utils" / "youtube_ws.enabled"
+        mode = "ws-disorder"  # Flowseal 2.0.0 default when the file is absent.
+
+        if settingsFile.is_file():
+            try:
+                settingsText = settingsFile.read_text(encoding="utf-8", errors="ignore")
+                match = re.search(
+                    r"^mode=([a-z0-9-]+)\s*$",
+                    settingsText,
+                    re.IGNORECASE | re.MULTILINE,
+                )
+                mode = match.group(1).lower() if match else "disabled"
+            except OSError:
+                mode = "disabled"
+
+        actionsByMode = {
+            "disabled": ("", ""),
+            "ws-fake": (
+                "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 "
+                "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+                "--blob=gz:0x00000000",
+            ),
+            "ws-disorder": (
+                "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+                "",
+            ),
+            "ws-disorder2": (
+                "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+                "",
+            ),
+        }
+
+        if mode not in actionsByMode:
+            mode = "disabled"
+        actions, extraOption = actionsByMode[mode]
+        if mode == "disabled":
+            return "", ""
+
+        luaDir = (ZAPRET_DIR / "lua").resolve()
+        youtubeOptions = (
+            "--wf-tcp-empty=1 --ipcache-hostname=1 "
+            f'--lua-init=@"{luaDir / "wssize-compensate.lua"}" '
+            f'--lua-init=@"{luaDir / "wssize-retry.lua"}"'
+        )
+        if extraOption:
+            youtubeOptions += " " + extraOption
+
+        youtubeProfile = (
+            "--name=GooglevideoWS --filter-tcp=443 "
+            "--hostlist-domains=googlevideo.com --payload=all --in-range=-s1 "
+            "--lua-desync=wssize_first_retry --lua-desync=wssize_compensate "
+            "--in-range=x --lua-desync=wssize:wsize=1:scale=1 "
+            f"--payload=tls_client_hello {actions} --new"
+        )
+        return youtubeOptions, youtubeProfile
 
     def getGameFilterValues(self):
         mode = self.getGameFilterStatus()
@@ -3452,12 +3561,13 @@ class EzZapretApp(ctk.CTk):
                     break
                 time.sleep(0.25)
 
-        # A failed service stop can leave winws.exe alive; terminate it before deleting.
-        self.runCommand(
-            ["taskkill", "/IM", "winws.exe", "/F"],
-            check=False,
-            timeout=10,
-        )
+        # A failed service stop can leave either kernel process alive.
+        for executableName in ("winws.exe", "winws2.exe"):
+            self.runCommand(
+                ["taskkill", "/IM", executableName, "/F"],
+                check=False,
+                timeout=10,
+            )
 
         if self.isServiceInstalled():
             self.runCommand(["sc", "delete", SERVICE_NAME], check=False, timeout=15)
@@ -3471,7 +3581,7 @@ class EzZapretApp(ctk.CTk):
         if self.isServiceInstalled():
             raise RuntimeError(
                 "Windows не удалил службу zapret. Закройте программы, использующие "
-                "winws.exe/WinDivert, и повторите отключение."
+                "winws.exe/winws2.exe/WinDivert, и повторите отключение."
             )
 
         # Match Flowseal's Remove Services cleanup for the bundled WinDivert drivers.
